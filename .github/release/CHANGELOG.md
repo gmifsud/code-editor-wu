@@ -4,10 +4,38 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+- Fix editor gutter diffs for git-crypt files in trusted worktrees.
+
+## 1.8.0 - 2026-12-11
+
+- Fix Cmd+Delete not discarding a file diff in the git panel.
+- Reduce redraws in the agent chat.
+- Fix SSH connections failing when GitHub rate-limits.
+- Fix extensions not finding programs on Windows when `PATH` is lowercase.
+- Handle apostrophes in Windows install path.
+- Fix saving files on sshfs-win drives.
+- Add a command to copy selected text with its file path.
+- Fix toasts covering the bottom panel.
+
+## 1.7.0 - 2026-12-06
+
+- Notify users on Wu <1.1.17 installed outside the default folder to manually update once.
+- Fix files dragged in from another app being ignored.
+- Fix Claude chat turns looking finished after a steer while the agent is still working.
+- Send Ctrl+S and Ctrl+T to the terminal on Windows and Linux.
+- Add attaching to a running container, from the remote projects window or the `projects: attach to running container` command.
+- Port changes from Zed 1.23.0, 1.24.4, 1.25.3, and 1.26.2.
+- Display agent chat errors in a single compact line.
+
+## 1.6.0 - 2026-12-03
+
 - Add support for opening projects in Dev Containers.
 - Replace aws-lc with ring for https.
 - Fix Chinese and other input methods stopping on Linux X11.
 - Fix Node.js language servers failing in projects with old node versions pinned.
+- Fix config files opening as JSON instead of JSONC.
+- List Wu under Windows Settings > Apps > Default apps.
+- Fix agent chats jumping when scrolling through a chat.
 
 ## 1.5.0 - 2026-11-22
 
