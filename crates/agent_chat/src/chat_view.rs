@@ -80,6 +80,9 @@ const DOCKED_COMPOSER_RADIUS: f32 = 22.;
 const SEND_BUTTON_SIZE: f32 = 28.;
 const USER_COLLAPSED_LINES: usize = 5;
 const USER_COLLAPSE_CHARS: usize = 400;
+const ERROR_COLLAPSED_LINES: usize = 3;
+const ERROR_COLLAPSE_CHARS: usize = 150;
+const ERROR_LINE_HEIGHT: f32 = 18.;
 const USER_LINE_HEIGHT: f32 = 22.;
 const USER_TOGGLE_GAP: f32 = 8.;
 const ATTACHMENT_THUMB_WIDTH: f32 = 112.;
@@ -174,8 +177,11 @@ pub struct ChatView {
     expanded_rows: HashSet<String>,
     group_overrides: HashMap<String, bool>,
     expanded_users: HashSet<usize>,
+    expanded_errors: HashSet<usize>,
     expanded_questions: HashSet<String>,
     user_markdown: HashMap<usize, Entity<Markdown>>,
+    user_previews: HashMap<usize, Entity<Markdown>>,
+    parse_watchers: HashMap<gpui::EntityId, Subscription>,
     selected_options: HashMap<String, Vec<String>>,
     question_pages: HashMap<String, usize>,
     answer_editors: HashMap<String, (Entity<Editor>, Subscription)>,
@@ -364,8 +370,11 @@ impl ChatView {
             expanded_rows: HashSet::default(),
             group_overrides: HashMap::default(),
             expanded_users: HashSet::default(),
+            expanded_errors: HashSet::default(),
             expanded_questions: HashSet::default(),
             user_markdown: HashMap::default(),
+            user_previews: HashMap::default(),
+            parse_watchers: HashMap::default(),
             selected_options: HashMap::default(),
             question_pages: HashMap::default(),
             answer_editors: HashMap::default(),
@@ -1429,6 +1438,40 @@ impl ChatView {
         }
     }
 
+    // The list keeps the height a saved message had before it was parsed, so scrolling up into it would jump.
+    fn remeasure_when_parsed(&mut self, entry: usize, cx: &mut Context<Self>) {
+        let Some(markdown) = self.entries(cx).get(entry).and_then(entry_markdown) else {
+            return;
+        };
+        if !markdown.read(cx).is_parse_deferred()
+            || self.parse_watchers.contains_key(&markdown.entity_id())
+        {
+            return;
+        }
+        let markdown = markdown.clone();
+        let subscription = cx.observe(&markdown, move |this, markdown, cx| {
+            if markdown.read(cx).is_parsing() {
+                return;
+            }
+            this.parse_watchers.remove(&markdown.entity_id());
+            let still_shown = this
+                .entries(cx)
+                .get(entry)
+                .and_then(entry_markdown)
+                .is_some_and(|current| *current == markdown);
+            // The scroll-top row is redrawn every frame, and remeasuring it would leave a stale scroll anchor.
+            if let Some(row) = this
+                .transcript
+                .row_for_entry(entry)
+                .filter(|&row| still_shown && row != this.list.logical_scroll_top().item_ix)
+            {
+                this.list.remeasure_items(row..row + 1);
+            }
+        });
+        self.parse_watchers
+            .insert(markdown.entity_id(), subscription);
+    }
+
     fn sync_transcript(&mut self, cx: &mut Context<Self>) {
         self.sync_turns(cx);
         self.scan_new_entries(cx);
@@ -1541,21 +1584,26 @@ impl ChatView {
         };
         let content = match row.kind {
             RowKind::User(index) => {
-                let user_text = self.user_markdown(index, cx);
+                let user_text = self.user_text_to_draw(index, cx);
                 let user_style = Self::user_style(self.message_style_for_frame(window, cx));
                 self.render_user_message(index, user_text, user_style, cx)
             }
             RowKind::Worked => self.render_worked_header(row.turn, &turn, cx),
             RowKind::ToolGroup { start, end } => {
+                for entry in start..end {
+                    self.remeasure_when_parsed(entry, cx);
+                }
                 let last_entry = self.entries(cx).len().saturating_sub(1);
                 let is_live = self.is_working(cx) && (start..end).contains(&last_entry);
                 self.render_tool_group(start..end, is_live, window, cx)
             }
             RowKind::Message(index) => {
+                self.remeasure_when_parsed(index, cx);
                 let style = self.message_style_for_frame(window, cx);
                 self.render_reply(index, style, cx)
             }
             RowKind::Notice(index) => self.render_notice(index, cx),
+            RowKind::Errors { start, end } => self.render_errors(start..end, cx),
             RowKind::Image(index) => self.render_generated_image(index, cx),
             RowKind::Actions => self.render_turn_actions(row.turn, &turn, cx),
             RowKind::Working => self.render_working_trailer(cx),
@@ -1778,21 +1826,47 @@ impl ChatView {
         {
             return Some(markdown.clone());
         }
-        let markdown = cx.new(|cx| {
-            Markdown::new_with_options(
-                text,
-                None,
-                None,
-                MarkdownOptions {
-                    parse_links_only: true,
-                    parse_block_quotes: true,
-                    ..Default::default()
-                },
-                cx,
-            )
-        });
+        let markdown = cx.new(|cx| new_user_markdown(text, cx));
         self.highlight_new_message(index, &markdown, cx);
         self.user_markdown.insert(index, markdown.clone());
+        Some(markdown)
+    }
+
+    fn user_text_to_draw(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Markdown>> {
+        let full_text = self.user_markdown(index, cx);
+        if self.user_message_collapsed(index, cx) {
+            self.user_preview(index, cx)
+        } else {
+            full_text
+        }
+    }
+
+    fn user_message_collapsed(&self, index: usize, cx: &App) -> bool {
+        match self.entries(cx).get(index) {
+            Some(Entry::User { text, .. }) => {
+                is_collapsible_user_text(text) && !self.expanded_users.contains(&index)
+            }
+            _ => false,
+        }
+    }
+
+    fn user_preview(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Entity<Markdown>> {
+        let preview = match self.entries(cx).get(index) {
+            Some(Entry::User { text, .. }) => collapsed_user_text(text).to_string(),
+            _ => return None,
+        };
+        if let Some(markdown) = self.user_previews.get(&index)
+            && markdown.read(cx).source().as_ref() == preview.as_str()
+        {
+            return Some(markdown.clone());
+        }
+        let markdown = cx.new(|cx| new_user_markdown(preview.into(), cx));
+        self.highlight_new_message(index, &markdown, cx);
+        self.user_previews.insert(index, markdown.clone());
         Some(markdown)
     }
 
@@ -1825,9 +1899,7 @@ impl ChatView {
         let attachments = attachments.clone();
         let editable =
             self.subagent.is_none() && self.session.read(cx).editable_message() == Some(index);
-        let line_count = text.lines().count();
-        let collapsible =
-            line_count > USER_COLLAPSED_LINES || text.chars().count() > USER_COLLAPSE_CHARS;
+        let collapsible = is_collapsible_user_text(&text);
         let expanded = self.expanded_users.contains(&index);
         let collapsed = collapsible && !expanded;
         let group: SharedString = format!("agent-user-{index}").into();
@@ -2122,19 +2194,14 @@ impl ChatView {
     }
 
     fn render_notice(&self, index: usize, cx: &Context<Self>) -> AnyElement {
-        let Some(Entry::Notice { text, is_error }) = self.entries(cx).get(index) else {
+        let Some(Entry::Notice { text, .. }) = self.entries(cx).get(index) else {
             return div().into_any_element();
         };
-        let text = crate::session::translated_notice(text);
-        if *is_error {
-            self.render_error(index, text, cx)
-        } else {
-            div()
-                .text_size(ui(12.))
-                .text_color(cx.theme().colors().text_muted)
-                .child(text)
-                .into_any_element()
-        }
+        div()
+            .text_size(ui(12.))
+            .text_color(cx.theme().colors().text_muted)
+            .child(crate::session::translated_notice(text))
+            .into_any_element()
     }
 
     fn render_generated_image(&self, index: usize, cx: &Context<Self>) -> AnyElement {
@@ -2293,89 +2360,136 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_error(&self, index: usize, text: SharedString, cx: &Context<Self>) -> AnyElement {
+    fn render_errors(&self, range: Range<usize>, cx: &Context<Self>) -> AnyElement {
+        let messages: Vec<SharedString> = self
+            .entries(cx)
+            .get(range.clone())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Notice {
+                    text,
+                    is_error: true,
+                } => Some(crate::session::translated_notice(text)),
+                _ => None,
+            })
+            .collect();
+        let Some(latest) = messages.last().cloned() else {
+            return div().into_any_element();
+        };
+        let start = range.start;
+        let count = messages.len();
+        let colors = cx.theme().colors();
         let danger = cx.theme().status().error;
-        let danger_muted = mix(danger, cx.theme().colors().text, 0.28).opacity(0.8);
-        let copy_key: SharedString = format!("copy-error-{index}").into();
+        let danger_muted = mix(danger, colors.text, 0.28).opacity(0.8);
+        let muted = colors.text_muted;
+        let expandable = count > 1
+            || latest.lines().count() > ERROR_COLLAPSED_LINES
+            || latest.chars().count() > ERROR_COLLAPSE_CHARS;
+        let expanded = expandable && self.expanded_errors.contains(&start);
+        let group: SharedString = format!("agent-errors-{start}").into();
+        let copy_key: SharedString = format!("copy-error-{start}").into();
         let is_copied = self.copied.as_ref() == Some(&copy_key);
-        div()
-            .py(px(4.))
+        let copy_text = messages
+            .iter()
+            .map(|message| message.as_ref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line_box = || {
+            div()
+                .flex_none()
+                .h(px(ERROR_LINE_HEIGHT))
+                .flex()
+                .items_center()
+        };
+        h_flex()
+            .id(("agent-errors", start))
+            .group(group.clone())
             .w_full()
+            .items_start()
+            .gap(px(8.))
+            .pl(px(8.))
+            .border_l_2()
+            .border_color(danger.opacity(0.45))
+            .text_size(px(12.))
+            .line_height(px(ERROR_LINE_HEIGHT))
+            .child(
+                line_box().child(icon(IconName::AgentDangerTriangle, 12.).text_color(danger_muted)),
+            )
             .child(
                 v_flex()
-                    .w_full()
-                    .overflow_hidden()
-                    .gap(px(6.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(danger.opacity(0.16))
-                    .bg(danger.opacity(0.05))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .child(
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .text_color(colors.text.opacity(0.8))
+                    .map(|this| {
+                        if expanded {
+                            this.children(messages.into_iter().map(|message| div().child(message)))
+                        } else {
+                            this.child(
                                 div()
-                                    .flex_none()
-                                    .size(px(20.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .bg(danger.opacity(0.12))
-                                    .child(
-                                        icon(IconName::AgentDangerTriangle, 12.)
-                                            .text_color(danger_muted),
-                                    ),
+                                    .line_clamp(ERROR_COLLAPSED_LINES)
+                                    .text_ellipsis()
+                                    .child(latest),
                             )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(danger_muted)
-                                    .child(t!("Error")),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id(ElementId::Name(copy_key.clone()))
-                                    .flex_none()
-                                    .size(px(20.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(danger.opacity(0.12)))
-                                    .tooltip(Tooltip::text(t!("Copy message")))
-                                    .child(
-                                        icon(
-                                            if is_copied {
-                                                IconName::AgentCheck
-                                            } else {
-                                                IconName::AgentCopy
-                                            },
-                                            12.,
-                                        )
-                                        .text_color(danger_muted),
-                                    )
-                                    .on_click(cx.listener({
-                                        let text = text.to_string();
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.copy(copy_key.clone(), text.clone(), cx)
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .w_full()
-                            .text_color(cx.theme().colors().text.opacity(0.8))
-                            .child(text),
+                        }
+                    }),
+            )
+            .when(count > 1, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_color(muted)
+                        .child(format!("×{count}")),
+                )
+            })
+            .when(expandable, |this| {
+                this.child(
+                    line_box().child(
+                        icon(
+                            if expanded {
+                                IconName::AgentArrowUp
+                            } else {
+                                IconName::AgentArrowDown
+                            },
+                            12.,
+                        )
+                        .text_color(muted),
                     ),
+                )
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.expanded_errors.remove(&start) {
+                        this.expanded_errors.insert(start);
+                    }
+                    cx.notify();
+                }))
+            })
+            .child(
+                line_box()
+                    .id(ElementId::Name(copy_key.clone()))
+                    .w(px(ERROR_LINE_HEIGHT))
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(danger.opacity(0.12)))
+                    .when(!is_copied, |this| this.visible_on_hover(group))
+                    .tooltip(Tooltip::text(t!("Copy message")))
+                    .child(
+                        icon(
+                            if is_copied {
+                                IconName::AgentCheck
+                            } else {
+                                IconName::AgentCopy
+                            },
+                            12.,
+                        )
+                        .text_color(danger_muted),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.copy(copy_key.clone(), copy_text.clone(), cx)
+                    })),
             )
             .into_any_element()
     }
@@ -2990,6 +3104,37 @@ fn code_text_style(cx: &App) -> TextStyleRefinement {
     }
 }
 
+fn new_user_markdown(text: SharedString, cx: &mut Context<Markdown>) -> Markdown {
+    Markdown::new_with_options(
+        text,
+        None,
+        None,
+        MarkdownOptions {
+            parse_links_only: true,
+            parse_block_quotes: true,
+            ..Default::default()
+        },
+        cx,
+    )
+}
+
+fn is_collapsible_user_text(text: &str) -> bool {
+    text.lines().nth(USER_COLLAPSED_LINES).is_some()
+        || text.chars().nth(USER_COLLAPSE_CHARS).is_some()
+}
+
+fn collapsed_user_text(text: &str) -> &str {
+    let lines_end = text
+        .match_indices('\n')
+        .nth(USER_COLLAPSED_LINES - 1)
+        .map_or(text.len(), |(index, _)| index);
+    let text = text.get(..lines_end).unwrap_or(text);
+    text.char_indices()
+        .nth(USER_COLLAPSE_CHARS * 2)
+        .and_then(|(index, _)| text.get(..index))
+        .unwrap_or(text)
+}
+
 fn render_diagram(diagram: Diagram, view: WeakEntity<ChatView>) -> AnyElement {
     let Diagram::Ready {
         image,
@@ -3500,6 +3645,7 @@ enum RowKind {
     ToolGroup { start: usize, end: usize },
     Message(usize),
     Notice(usize),
+    Errors { start: usize, end: usize },
     Image(usize),
     Actions,
     Working,
@@ -3510,9 +3656,10 @@ impl RowKind {
     fn spacing(self) -> Option<TranscriptRow> {
         match self {
             RowKind::Worked | RowKind::ToolGroup { .. } => Some(TranscriptRow::ToolGroup),
-            RowKind::Message(_) | RowKind::Notice(_) | RowKind::Image(_) => {
-                Some(TranscriptRow::Other)
-            }
+            RowKind::Message(_)
+            | RowKind::Notice(_)
+            | RowKind::Errors { .. }
+            | RowKind::Image(_) => Some(TranscriptRow::Other),
             RowKind::User(_) | RowKind::Actions | RowKind::Working | RowKind::Retry(_) => None,
         }
     }
@@ -3523,6 +3670,7 @@ impl RowKind {
             RowKind::ToolGroup { start, .. } => Some(("agent-row-tools", start).into()),
             RowKind::Message(entry) => Some(("agent-row-message", entry).into()),
             RowKind::Notice(entry) => Some(("agent-row-notice", entry).into()),
+            RowKind::Errors { start, .. } => Some(("agent-row-errors", start).into()),
             RowKind::Image(entry) => Some(("agent-row-image", entry).into()),
             RowKind::Actions => Some(("agent-row-actions", turn).into()),
             RowKind::Working => Some(("agent-row-working", turn).into()),
@@ -3544,6 +3692,10 @@ impl Row {
                 turn: self.turn,
                 kind: RowKind::ToolGroup { start, end: start },
             },
+            RowKind::Errors { start, .. } => Row {
+                turn: self.turn,
+                kind: RowKind::Errors { start, end: start },
+            },
             _ => self,
         }
     }
@@ -3554,7 +3706,7 @@ impl Row {
             | RowKind::Message(entry)
             | RowKind::Notice(entry)
             | RowKind::Image(entry) => entry,
-            RowKind::ToolGroup { start, .. } => start,
+            RowKind::ToolGroup { start, .. } | RowKind::Errors { start, .. } => start,
             RowKind::Worked => turn.items.start,
             RowKind::Actions | RowKind::Working | RowKind::Retry(_) => turn.items.end,
         }
@@ -3597,10 +3749,15 @@ fn push_turn_rows(
         _ => turn.items.clone(),
     };
     let mut group: Option<(usize, bool)> = None;
+    let mut errors: Option<usize> = None;
     for index in shown.start..shown.end.min(entries.len()) {
         let Some(entry) = entries.get(index) else {
             break;
         };
+        let is_error = matches!(entry, Entry::Notice { is_error: true, .. });
+        if !is_error && let Some(start) = errors.take() {
+            push(RowKind::Errors { start, end: index });
+        }
         let spawns_subagent = match entry {
             Entry::Tool(tool) => Some(tool.call.is_subagent_spawn()),
             Entry::Thinking(_) => Some(false),
@@ -3619,10 +3776,19 @@ fn push_turn_rows(
                 }
             }
             Entry::Assistant { .. } => push(RowKind::Message(index)),
+            Entry::Notice { .. } if is_error => {
+                errors.get_or_insert(index);
+            }
             Entry::Notice { .. } => push(RowKind::Notice(index)),
             Entry::Image { .. } => push(RowKind::Image(index)),
             Entry::User { .. } => {}
         }
+    }
+    if let Some(start) = errors {
+        push(RowKind::Errors {
+            start,
+            end: shown.end.min(entries.len()),
+        });
     }
     if let Some((start, _)) = group {
         push(RowKind::ToolGroup {
@@ -3868,6 +4034,13 @@ impl Transcript {
     fn entry_for_row(&self, row: usize) -> Option<usize> {
         let row = self.rows.get(row)?;
         Some(row.first_entry(self.turns.get(row.turn)?))
+    }
+}
+
+fn entry_markdown(entry: &Entry) -> Option<&Entity<Markdown>> {
+    match entry {
+        Entry::Assistant { markdown, .. } | Entry::Thinking(markdown) => Some(markdown),
+        _ => None,
     }
 }
 
@@ -4551,6 +4724,160 @@ mod tests {
         );
         assert_eq!(shown.transcript.turns.len(), 1);
         assert_eq!(shown.transcript.turns[0].user, None);
+    }
+
+    #[gpui::test]
+    async fn errors_in_a_row_share_one_row(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let error = |message: &str| agent_harness::AgentEvent::Error {
+            message: message.into(),
+        };
+        let working = RowFlags {
+            working: true,
+            ..SHOWN_IN_FULL
+        };
+        let expanded_work = HashSet::default();
+        let mut shown = ShownRows {
+            transcript: Transcript::default(),
+            list: Vec::new(),
+        };
+
+        crate::session::tests::feed_user(&session, "first", cx);
+        crate::session::tests::feed_events(&session, vec![error("one")], cx);
+        shown.sync(&session, working, &expanded_work, cx);
+        assert_eq!(
+            shown.transcript.rows,
+            [
+                row(0, RowKind::User(0)),
+                row(0, RowKind::Errors { start: 1, end: 2 }),
+                row(0, RowKind::Working),
+            ]
+        );
+
+        crate::session::tests::feed_events(&session, vec![error("two")], cx);
+        let edits = shown.sync(&session, working, &expanded_work, cx);
+        assert_eq!(
+            edits,
+            RowEdits {
+                splice: None,
+                remeasure: vec![1],
+            },
+            "an error joining the last run only remeasures that run"
+        );
+
+        crate::session::tests::feed_events(&session, vec![text("Back."), error("three")], cx);
+        shown.sync(&session, working, &expanded_work, cx);
+        assert_eq!(
+            shown.transcript.rows,
+            [
+                row(0, RowKind::User(0)),
+                row(0, RowKind::Errors { start: 1, end: 3 }),
+                row(0, RowKind::Message(3)),
+                row(0, RowKind::Errors { start: 4, end: 5 }),
+                row(0, RowKind::Working),
+            ]
+        );
+        assert_eq!(shown.transcript.row_for_entry(2), Some(1));
+    }
+
+    #[gpui::test]
+    async fn scrolling_up_into_a_saved_message_does_not_jump(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        crate::session::tests::feed_user(&session, "a long task", cx);
+        let paragraphs = vec!["A paragraph about this step."; 30].join("\n\n");
+        for step in 0..12 {
+            crate::session::tests::feed_events(
+                &session,
+                vec![
+                    text(&format!("Step {step}.\n\n{paragraphs}")),
+                    tool_call(&format!("tool-{step}"), "Bash"),
+                ],
+                cx,
+            );
+        }
+        session.update(cx, |session, cx| {
+            session.update_settings(
+                |settings| settings.permission = agent_harness::PermissionMode::FullAccess,
+                cx,
+            )
+        });
+        let id = session.read_with(cx, |session, _| session.metadata().id.clone());
+        cx.executor().advance_clock(Duration::from_secs(60));
+        let saved_entries = directory.path().join(format!("{id}.entries.json"));
+        run_until(cx, |_| saved_entries.exists());
+        let reopened_store = new_store(directory.path(), cx);
+        cx.run_until_parked();
+        let reopened = reopened_store
+            .update(cx, |store, cx| store.open_session(&id, cx))
+            .await
+            .expect("chat reopens");
+
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (chat, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(
+                reopened.clone(),
+                store.clone(),
+                project,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(cx);
+        let tool_row = chat.read_with(cx, |chat, _| {
+            let rows = &chat.transcript.rows;
+            (1..rows.len())
+                .rev()
+                .filter(|&ix| {
+                    matches!(rows[ix].kind, RowKind::ToolGroup { .. })
+                        && matches!(rows[ix - 1].kind, RowKind::Message(_))
+                })
+                .nth(3)
+                .expect("a tool row below a reply")
+        });
+        chat.update(cx, |chat, cx| {
+            chat.list.scroll_to(ListOffset {
+                item_ix: tool_row,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        let tool_row_top = |cx: &mut VisualTestContext| {
+            chat.read_with(cx, |chat, _| {
+                chat.list
+                    .bounds_for_item(tool_row)
+                    .expect("tool row is on screen")
+                    .top()
+            })
+        };
+        let before = tool_row_top(cx);
+        chat.update(cx, |chat, cx| {
+            chat.list.scroll_by(px(-30.));
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(tool_row_top(cx) - before, px(30.));
     }
 
     #[gpui::test]
@@ -5560,5 +5887,68 @@ mod tests {
                 Some(Entry::User { text, .. }) if text.as_ref() == "/nothing-like-this"
             ))
         });
+    }
+
+    #[test]
+    fn collapsed_messages_keep_only_their_first_lines() {
+        let many_lines: String = (0..50).map(|line| format!("line {line}\n")).collect();
+        assert_eq!(
+            collapsed_user_text(&many_lines),
+            "line 0\nline 1\nline 2\nline 3\nline 4"
+        );
+        let one_long_line = "é".repeat(10_000);
+        assert_eq!(
+            collapsed_user_text(&one_long_line).chars().count(),
+            USER_COLLAPSE_CHARS * 2
+        );
+        assert_eq!(collapsed_user_text("short"), "short");
+    }
+
+    #[gpui::test]
+    async fn a_collapsed_message_lays_out_only_its_preview(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let pasted: String = (0..3000).map(|line| format!("log line {line}\n")).collect();
+        crate::session::tests::feed_user(&session, &pasted, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(
+                session.clone(),
+                store.clone(),
+                project,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(900.)));
+        cx.run_until_parked();
+        let drawn_source = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.user_text_to_draw(0, cx)
+                    .map(|markdown| markdown.read(cx).source().to_string())
+            })
+            .expect("the message has text to draw")
+        };
+        assert_eq!(drawn_source(cx).lines().count(), USER_COLLAPSED_LINES);
+        assert!(
+            view.read_with(cx, |view, _| view.user_markdown.contains_key(&0)),
+            "search can still reach the whole message while it is collapsed"
+        );
+
+        view.update(cx, |view, cx| {
+            view.expanded_users.insert(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn_source(cx), pasted);
     }
 }
